@@ -1,0 +1,20 @@
+[Unit]
+Description=mt-use Exness cent daemon supervisor
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/workspace/mt-use
+ExecStart=/bin/bash /home/hatch/workspace/mt-use/scripts/supervise-exness.sh
+# The supervisor itself restarts the daemon with backoff and exits 0 when
+# another instance already holds the lock; only restart it on real failure.
+# Unlike FeneFX there is no prop device-count guard on this personal cent
+# account, and the device ID is persisted per server+login, so automatic
+# recovery does not create a new device.
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

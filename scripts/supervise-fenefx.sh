@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Persistent supervisor for the FeneFX daemon.
+# Fixes the restart bug: the old wrapper gave up after 6 attempts and the
+# password lived only in the parent shell environment, so any VM restart
+# killed the daemon permanently and forced a fresh login (new "device").
+# This supervisor restarts forever with backoff and reads the password from
+# a private credential file (0600), never from chat.
+#
+# Single-instance: an flock is held for the supervisor's whole lifetime, so
+# a second start (systemd unit, recovery job, manual nohup) exits cleanly
+# instead of spawning a duplicate daemon and a duplicate broker login.
+# Note: this script alone cannot survive a VM replacement (the process dies
+# with the VM); deploy/mtused-fenefx.service plus the saved recovery job are
+# what bring it back afterwards.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+if [ -z "${MT5_LOGIN:-}" ] && [ -f "run/.fenefx-login" ]; then MT5_LOGIN="$(cat "run/.fenefx-login")"; fi
+export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create run/.fenefx-login}"
+export MT5_SERVER='FeneFX-Server'
+export MT5_HOST=terminal.fenefx.com
+export MT_USE_ALLOW_TRADING=1
+export MT5_PASSWORD_FILE="${MT5_PASSWORD_FILE:-$PWD/run/.fenefx-cred}"
+RUN_DIR="${MT_USE_RUN_DIR:-run}"
+SOCKET="$RUN_DIR/mtused-fenefx.sock"
+LOG="$RUN_DIR/mtused-fenefx.log"
+DAEMON_BIN="${MTUSED_GO_BIN:-./bin/mtused-go}"
+mkdir -p "$RUN_DIR"
+
+exec 9>"$RUN_DIR/.supervise-fenefx.lock"
+if ! flock -n 9; then
+  echo "$(date -u +%FT%TZ) supervisor already running; not starting a duplicate" >> "$LOG"
+  exit 0
+fi
+
+child=""
+trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; fi; exit 0' TERM INT
+
+delay=3
+while true; do
+  rm -f "$SOCKET"
+  started=$(date +%s)
+  "$DAEMON_BIN" -socket "$SOCKET" >> "$LOG" 2>&1 &
+  child=$!
+  wait "$child"
+  child=""
+  ran=$(( $(date +%s) - started ))
+  # A daemon that stayed up a while was healthy; do not keep an old,
+  # grown backoff for its first crash after a long run.
+  if [ "$ran" -ge 300 ]; then delay=3; fi
+  echo "$(date -u +%FT%TZ) daemon exited after ${ran}s, restarting in ${delay}s" >> "$LOG"
+  sleep "$delay"
+  if [ "$delay" -lt 60 ]; then delay=$((delay * 2)); fi
+done

@@ -1,0 +1,17 @@
+[Unit]
+Description=mt-use FeneFX daemon supervisor
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/workspace/mt-use
+ExecStart=/bin/bash /home/hatch/workspace/mt-use/scripts/supervise-fenefx.sh
+# The supervisor itself restarts the daemon with backoff and exits 0 when
+# another instance already holds the lock; only restart it on real failure.
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

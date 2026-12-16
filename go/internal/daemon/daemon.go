@@ -1,0 +1,333 @@
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/mt-use/mtused/internal/broker"
+)
+
+type Request struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params map[string]any  `json:"params"`
+}
+
+type client struct {
+	conn net.Conn
+	mu   sync.Mutex
+	subs map[string]bool
+}
+
+func (c *client) send(value any) error {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	frame := make([]byte, 4+len(body))
+	binary.BigEndian.PutUint32(frame, uint32(len(body)))
+	copy(frame[4:], body)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err = c.conn.Write(frame)
+	return err
+}
+
+type Daemon struct {
+	SocketPath string
+	Session    broker.Session
+	Mock       bool
+
+	listener    net.Listener
+	started     time.Time
+	seq         uint64
+	mu          sync.Mutex
+	clients     map[*client]bool
+	snapshot    broker.Snapshot
+	idempotency map[string]any
+}
+
+func (d *Daemon) Start(ctx context.Context) error {
+	if d.Session == nil {
+		return errors.New("broker session is required")
+	}
+	d.idempotency = map[string]any{}
+	d.Session.SetEventHandler(d.broadcast)
+	if err := d.Session.Start(ctx); err != nil {
+		return err
+	}
+	snapshot, err := d.Session.Snapshot(ctx)
+	if err == nil {
+		d.snapshot = snapshot
+	}
+	if err := os.MkdirAll(filepath.Dir(d.SocketPath), 0o700); err != nil {
+		return err
+	}
+	_ = os.Remove(d.SocketPath)
+	listener, err := net.Listen("unix", d.SocketPath)
+	if err != nil {
+		return err
+	}
+	d.listener = listener
+	d.clients = map[*client]bool{}
+	d.started = time.Now()
+	if err := os.Chmod(d.SocketPath, 0o600); err != nil {
+		return err
+	}
+	go d.acceptLoop(ctx)
+	go d.refreshLoop(ctx)
+	return nil
+}
+
+func (d *Daemon) broadcast(eventType string, payload any) {
+	d.mu.Lock()
+	d.seq++
+	event := map[string]any{"event": eventType, "seq": d.seq, "time": time.Now().UnixMilli(), "payload": payload}
+	clients := make([]*client, 0, len(d.clients))
+	for c := range d.clients {
+		if c.subs[eventType] || c.subs["*"] {
+			clients = append(clients, c)
+		}
+	}
+	d.mu.Unlock()
+	for _, c := range clients {
+		_ = c.send(event)
+	}
+}
+func (d *Daemon) refreshLoop(ctx context.Context) {
+	_, _ = d.Session.Quote(ctx, "XAUUSD")
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			snapshot, err := d.Session.Snapshot(ctx)
+			if err == nil {
+				d.snapshot = snapshot
+				d.broadcast("state", map[string]any{"account": snapshot.Account, "positions": snapshot.Positions, "orders": snapshot.Orders, "quotes": snapshot.Quotes})
+			}
+		}
+	}
+}
+func (d *Daemon) Close() error {
+	if d.listener != nil {
+		_ = d.listener.Close()
+	}
+	d.mu.Lock()
+	for c := range d.clients {
+		_ = c.conn.Close()
+	}
+	d.mu.Unlock()
+	_ = os.Remove(d.SocketPath)
+	if d.Session != nil {
+		return d.Session.Close()
+	}
+	return nil
+}
+
+func (d *Daemon) acceptLoop(ctx context.Context) {
+	for {
+		conn, err := d.listener.Accept()
+		if err != nil {
+			return
+		}
+		c := &client{conn: conn, subs: map[string]bool{}}
+		d.mu.Lock()
+		d.clients[c] = true
+		d.mu.Unlock()
+		go d.serve(ctx, c)
+	}
+}
+
+func readFrame(reader io.Reader) ([]byte, error) {
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(reader, header); err != nil {
+		return nil, err
+	}
+	length := binary.BigEndian.Uint32(header)
+	if length > 8*1024*1024 {
+		return nil, fmt.Errorf("frame too large: %d", length)
+	}
+	body := make([]byte, length)
+	_, err := io.ReadFull(reader, body)
+	return body, err
+}
+
+func (d *Daemon) health() map[string]any {
+	d.mu.Lock()
+	clients := len(d.clients)
+	d.mu.Unlock()
+	return map[string]any{
+		"ok": true, "daemon": "mt-used", "implementation": "go", "phase": 2,
+		"transport": "unix-socket-length-prefixed-json", "mock": d.Mock,
+		"socket": d.SocketPath, "started_at": d.started.UnixMilli(),
+		"uptime_ms": time.Since(d.started).Milliseconds(), "clients": clients, "seq": d.seq,
+	}
+}
+
+func (d *Daemon) handle(ctx context.Context, c *client, req Request) (any, error) {
+	switch req.Method {
+	case "health":
+		return d.health(), nil
+	case "snapshot":
+		refresh, _ := req.Params["refresh"].(bool)
+		if refresh || d.snapshot.Account == nil {
+			snapshot, err := d.Session.Snapshot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			d.snapshot = snapshot
+		}
+		return map[string]any{"health": d.health(), "account": d.snapshot.Account, "positions": d.snapshot.Positions, "orders": d.snapshot.Orders, "quotes": d.snapshot.Quotes, "cached": !refresh}, nil
+	case "quote.get":
+		symbol, _ := req.Params["symbol"].(string)
+		if symbol == "" {
+			symbol = "XAUUSD"
+		}
+		return d.Session.Quote(ctx, symbol)
+	case "candles.get":
+		symbol, _ := req.Params["symbol"].(string)
+		timeframe, _ := req.Params["timeframe"].(string)
+		countFloat, _ := req.Params["count"].(float64)
+		if symbol == "" {
+			symbol = "XAUUSD"
+		}
+		if timeframe == "" {
+			timeframe = "M15"
+		}
+		count := int(countFloat)
+		if count <= 0 {
+			count = 100
+		}
+		candles, err := d.Session.Candles(ctx, symbol, timeframe, count)
+		return map[string]any{"candles": candles, "received_at": time.Now().UnixMilli(), "age_ms": 0, "cached": false}, err
+	case "symbol.info":
+		symbol, _ := req.Params["symbol"].(string)
+		if symbol == "" {
+			symbol = "XAUUSD"
+		}
+		return d.Session.SymbolInfo(ctx, symbol)
+	case "data_quality":
+		symbol, _ := req.Params["symbol"].(string)
+		if symbol == "" {
+			symbol = "XAUUSD"
+		}
+		return d.Session.DataQuality(ctx, symbol)
+	case "subscribe":
+		topics, _ := req.Params["topics"].([]any)
+		if len(topics) == 0 {
+			c.subs["*"] = true
+		}
+		for _, topic := range topics {
+			if name, ok := topic.(string); ok {
+				c.subs[name] = true
+			}
+		}
+		subscribed := make([]string, 0, len(c.subs))
+		for topic := range c.subs {
+			subscribed = append(subscribed, topic)
+		}
+		return map[string]any{"subscribed": subscribed}, nil
+	case "order.place":
+		confirm, _ := req.Params["confirm"].(bool)
+		allow, _ := req.Params["allow_trading"].(bool)
+		key, _ := req.Params["idempotency_key"].(string)
+		if !confirm || !allow || key == "" {
+			return nil, fmt.Errorf("daemon trading requires confirm, allow_trading and idempotency_key")
+		}
+		d.mu.Lock()
+		if previous, ok := d.idempotency[key]; ok {
+			d.mu.Unlock()
+			return previous, nil
+		}
+		d.mu.Unlock()
+		order := broker.OrderRequest{
+			Type: stringParam(req.Params, "type"), PendingType: stringParam(req.Params, "pending_type"),
+			Symbol: stringParam(req.Params, "symbol"), Volume: floatParam(req.Params, "volume"),
+			Price: floatParam(req.Params, "price"), SL: floatParam(req.Params, "sl"), TP: floatParam(req.Params, "tp"),
+			Deviation: uint32(floatParam(req.Params, "deviation")), Comment: stringParam(req.Params, "comment"),
+		}
+		if order.Symbol == "" {
+			order.Symbol = "XAUUSD"
+		}
+		result, err := d.Session.PlaceOrder(ctx, order)
+		if err == nil {
+			d.mu.Lock()
+			d.idempotency[key] = result
+			d.mu.Unlock()
+			_, _ = d.Session.Snapshot(ctx)
+		}
+		return result, err
+	case "position.close":
+		confirm, _ := req.Params["confirm"].(bool)
+		allow, _ := req.Params["allow_trading"].(bool)
+		if !confirm || !allow {
+			return nil, fmt.Errorf("daemon trading requires confirm and allow_trading")
+		}
+		return d.Session.ClosePosition(ctx, int64(floatParam(req.Params, "ticket")), floatParam(req.Params, "volume"))
+	case "position.modify":
+		confirm, _ := req.Params["confirm"].(bool)
+		allow, _ := req.Params["allow_trading"].(bool)
+		if !confirm || !allow {
+			return nil, fmt.Errorf("daemon trading requires confirm and allow_trading")
+		}
+		return d.Session.ModifyPosition(ctx, int64(floatParam(req.Params, "ticket")), floatParam(req.Params, "sl"), floatParam(req.Params, "tp"))
+	case "order.cancel":
+		confirm, _ := req.Params["confirm"].(bool)
+		allow, _ := req.Params["allow_trading"].(bool)
+		if !confirm || !allow {
+			return nil, fmt.Errorf("daemon trading requires confirm and allow_trading")
+		}
+		return d.Session.CancelOrder(ctx, int64(floatParam(req.Params, "ticket")))
+	default:
+		return nil, fmt.Errorf("unsupported daemon method: %s", req.Method)
+	}
+}
+
+func (d *Daemon) serve(ctx context.Context, c *client) {
+	defer func() {
+		d.mu.Lock()
+		delete(d.clients, c)
+		d.mu.Unlock()
+		_ = c.conn.Close()
+	}()
+	reader := bufio.NewReader(c.conn)
+	for {
+		body, err := readFrame(reader)
+		if err != nil {
+			return
+		}
+		var req Request
+		if err := json.Unmarshal(body, &req); err != nil {
+			_ = c.send(map[string]any{"id": nil, "ok": false, "error": map[string]any{"code": "BAD_FRAME", "message": err.Error()}})
+			continue
+		}
+		result, err := d.handle(ctx, c, req)
+		if err != nil {
+			_ = c.send(map[string]any{"id": req.ID, "ok": false, "error": map[string]any{"code": "ERROR", "message": err.Error()}})
+			continue
+		}
+		_ = c.send(map[string]any{"id": req.ID, "ok": true, "result": result})
+	}
+}
+
+func stringParam(params map[string]any, name string) string {
+	value, _ := params[name].(string)
+	return value
+}
+func floatParam(params map[string]any, name string) float64 {
+	value, _ := params[name].(float64)
+	return value
+}

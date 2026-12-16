@@ -1,0 +1,15 @@
+node_modules/
+.env
+.mt-use/
+*.log
+__pycache__/
+*.pyc
+
+run/
+bin/mtused-go
+*.sock
+*.cred
+*-cred
+*-login
+.session-*.json
+.device-id-*
