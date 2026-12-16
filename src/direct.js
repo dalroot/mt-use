@@ -3,7 +3,7 @@ import { loadSessionState, usableToken } from './session-state.js';
 import { Discovery } from './discovery.js';
 import { MtUseError, unsupportedError, validationError } from './errors.js';
 import {
-  CMD, PROTOCOL_ACTION, loginPayload, parseTicks, parseTradeResult,
+  CMD, PROTOCOL_ACTION, initPayload, loginPayload, parseTicks, parseTradeResult,
   parseTradeTransactions,
 } from './protocol.js';
 import { Mt5Session } from './transport.js';
@@ -83,6 +83,7 @@ export class DirectBackend {
       env: this.env,
       onFrame: (frame) => this.dispatch(frame),
     });
+    this.initSent = false;
     await this.session.connect(this.auth.cookie);
     this.auth.cookie = this.session.cookie;
     if (usableToken(this.auth.token)) this.auth.persist();
@@ -151,8 +152,26 @@ export class DirectBackend {
   // once when there is no token, or when the server explicitly rejects
   // the token (expired/revoked). A timeout/transport error is NOT a
   // rejection and must not turn into a fresh password login.
+  // Cmd 29 pre-login init, sent once per connection exactly like the
+  // web terminal: with the entered password on a password login, with
+  // an empty password on a token resume. Best-effort: the server
+  // accepts cmd 28 without it, so an INIT failure never blocks or
+  // reroutes authentication.
+  async sendInit(withPassword) {
+    if (this.initSent) return;
+    this.initSent = true;
+    try {
+      await this.session.request(CMD.INIT, initPayload({
+        password: withPassword ? this.auth.password() : '',
+        deviceId: this.auth.deviceId,
+      }), { timeoutMs: Math.min(this.timeoutMs, 5_000), allowTimeoutNull: true, operation: 'MT5 session init' });
+    } catch { /* proceed to login; INIT is a mirror, not a gate */ }
+  }
+
   async authenticate(login) {
-    if (usableToken(this.auth.token) && this.auth.loginId === login) {
+    const resuming = usableToken(this.auth.token) && this.auth.loginId === login;
+    await this.sendInit(!resuming);
+    if (resuming) {
       const frame = await this.session.request(CMD.LOGIN, loginPayload({
         login,
         token: this.auth.token,
@@ -233,6 +252,7 @@ export class DirectBackend {
           env: this.env,
           onFrame: (frame) => this.dispatch(frame),
         });
+        this.initSent = false;
         await this.session.connect(this.auth.cookie);
         this.auth.cookie = this.session.cookie;
         if (usableToken(this.auth.token)) this.auth.persist();

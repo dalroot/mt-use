@@ -33,6 +33,7 @@ type DirectSession struct {
 	deviceID      []byte
 	cookie        string
 	handler       EventHandler
+	initSent      bool
 	stopHeartbeat chan struct{}
 	serverOffset  int64
 	reconnectMu   sync.Mutex
@@ -109,6 +110,7 @@ func (d *DirectSession) Start(ctx context.Context) error {
 		d.deviceID = deviceID
 	}
 	d.session = newMT5Session(endpoint, d.dispatch)
+	d.initSent = false
 	d.wireOnClose(d.session)
 	d.session.cookie = d.cookie
 	// A failed Start must not leak a half-open session: the daemon
@@ -203,7 +205,26 @@ func (d *DirectSession) acceptLoginFrame(frame *protocol.Frame) {
 // rejects the token (expired/revoked). A transport error or timeout is
 // NOT a rejection: it must not turn into a fresh password login, because
 // the supervisor retry can still resume the same session.
+// sendInit mirrors the web terminal's cmd 29 pre-login init, once per
+// connection: with the password on a password login, empty on a token
+// resume. Best-effort — the server accepts cmd 28 without it, so an
+// INIT failure never blocks or reroutes authentication.
+func (d *DirectSession) sendInit(ctx context.Context, withPassword bool) {
+	if d.initSent {
+		return
+	}
+	d.initSent = true
+	password := ""
+	if withPassword {
+		if loaded, err := loadMT5Password(); err == nil {
+			password = loaded
+		}
+	}
+	_, _ = d.session.request(ctx, protocol.CmdInit, protocol.InitPayload(password, d.deviceID), 5*time.Second)
+}
+
 func (d *DirectSession) authenticate(ctx context.Context) error {
+	d.sendInit(ctx, !usableToken(d.token))
 	if usableToken(d.token) {
 		payload := protocol.LoginPayload(d.login, "", d.endpoint.Host, d.deviceID, d.token, d.um)
 		frame, err := d.session.request(ctx, protocol.CmdLogin, payload, 15*time.Second)
@@ -310,6 +331,7 @@ func (d *DirectSession) reconnect(ctx context.Context) error {
 	}
 	d.bookSeeded = false
 	d.session = newMT5Session(d.endpoint, d.dispatch)
+	d.initSent = false
 	d.wireOnClose(d.session)
 	d.session.cookie = d.cookie
 	if err := d.session.connect(ctx); err != nil {

@@ -137,6 +137,52 @@ func fetchTerminalPage(ctx context.Context, url string, clients []*http.Client) 
 	return nil, lastErr
 }
 
+var assetPattern = regexp.MustCompile(`(?i)<(?:script|link)[^>]+(?:src|href)=["']([^"']+)["']`)
+
+func fetchPageAssets(ctx context.Context, page []byte, pageURL string) {
+	base, err := url.Parse(pageURL)
+	if err != nil {
+		return
+	}
+	clients := discoveryClients()
+	count := 0
+	for _, match := range assetPattern.FindAllSubmatch(page, -1) {
+		if count >= 8 {
+			break
+		}
+		href := string(match[1])
+		lower := strings.ToLower(href)
+		if !strings.Contains(lower, ".js") && !strings.Contains(lower, ".css") && !strings.Contains(lower, ".wasm") {
+			continue
+		}
+		assetURL, err := base.Parse(href)
+		if err != nil {
+			continue
+		}
+		count++
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL.String(), nil)
+		if err != nil {
+			continue
+		}
+		browserPageHeaders(request.Header)
+		request.Header.Set("Accept", "*/*")
+		request.Header.Set("Referer", pageURL)
+		request.Header.Set("Sec-Fetch-Dest", "script")
+		request.Header.Set("Sec-Fetch-Mode", "no-cors")
+		request.Header.Set("Sec-Fetch-Site", "same-origin")
+		request.Header.Del("Sec-Fetch-User")
+		request.Header.Del("Upgrade-Insecure-Requests")
+		for _, client := range clients {
+			response, err := client.Do(request)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4*1024*1024))
+				response.Body.Close()
+				break
+			}
+		}
+	}
+}
+
 func inspectEndpoint(ctx context.Context, host string, port int, path string) ([]Endpoint, error) {
 	if path == "" {
 		path = "/terminal"
@@ -169,6 +215,11 @@ func inspectEndpoint(ctx context.Context, host string, port int, path string) ([
 	if err := json.Unmarshal(match[1], &params); err != nil {
 		return nil, err
 	}
+	// A browser loads the terminal page's JS/CSS assets before it
+	// opens the WSS. Mirror that subresource traffic (best-effort,
+	// same egress) so the page-load → WSS sequence matches a real
+	// terminal visit instead of a bare socket upgrade.
+	fetchPageAssets(ctx, body, fmt.Sprintf("https://%s:%d%s", host, port, path))
 	var endpoints []Endpoint
 	for _, server := range params.Servers {
 		if server.Server != "" {

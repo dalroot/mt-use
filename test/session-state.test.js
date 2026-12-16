@@ -6,6 +6,7 @@ import test from 'node:test';
 import { DirectBackend } from '../src/direct.js';
 import { CMD } from '../src/protocol.js';
 import { deviceIdPath, loadSessionState, runDir, sessionStatePath } from '../src/session-state.js';
+import { initPayload } from '../src/protocol.js';
 import { upgradeRequestLines, userAgent } from '../src/transport.js';
 
 // Login payload layout (src/protocol.js loginPayload): password wchar at
@@ -151,6 +152,16 @@ test('resume state paths anchor to the package run dir, not the CWD', () => {
   } finally {
     process.chdir(before);
   }
+});
+
+test('cmd 29 init payload mirrors the login layout up to the URL field', () => {
+  const deviceId = Buffer.alloc(16, 7);
+  const payload = initPayload({ password: 'secret', deviceId });
+  assert.equal(payload.length, 744);
+  assert.equal(payload.subarray(4, 68).toString('utf16le').split('\0')[0], 'secret');
+  assert.deepEqual(payload.subarray(196, 212), deviceId);
+  const resumed = initPayload({ password: '', deviceId });
+  assert.equal(resumed.subarray(4, 68).toString('utf16le').split('\0')[0], '');
 });
 
 test('WSS upgrade matches Chrome exactly: header set and order', () => {

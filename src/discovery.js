@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
@@ -17,24 +16,57 @@ async function proxiedFetch(url, { headers, timeoutMs, env }) {
   const port = Number(target.port || 443);
   const tunnel = await openProxyTunnel(proxy, target.hostname, port, timeoutMs);
   const socket = tls.connect({ socket: tunnel, servername: target.hostname, rejectUnauthorized: true });
+  // Speak HTTP/1.1 directly over the TLS socket: handing a
+  // pre-connecting TLSSocket to https.request's agent races the
+  // handshake (EPROTO "wrong version number" against this gateway).
   return new Promise((resolve, reject) => {
-    const request = https.request({
-      host: target.hostname, port, path: target.pathname + target.search,
-      method: 'GET', headers, agent: false,
-      createConnection: () => socket,
-    }, (response) => {
-      const chunks = [];
-      response.on('data', (chunk) => chunks.push(chunk));
-      response.on('end', () => resolve({
-        ok: response.statusCode >= 200 && response.statusCode < 300,
-        status: response.statusCode,
-        text: async () => Buffer.concat(chunks).toString('utf8'),
-      }));
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('Discovery request timed out.'));
+    }, timeoutMs);
+    const chunks = [];
+    socket.on('error', (error) => { clearTimeout(timer); reject(error); });
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('end', () => {
+      clearTimeout(timer);
+      const raw = Buffer.concat(chunks);
+      const split = raw.indexOf('\r\n\r\n');
+      if (split < 0) return reject(new Error('Discovery response was not HTTP.'));
+      const head = raw.subarray(0, split).toString('latin1');
+      const status = Number(head.split(' ')[1] || 0);
+      let body = raw.subarray(split + 4);
+      if (/transfer-encoding:\s*chunked/i.test(head)) body = decodeChunked(body);
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        text: async () => body.toString('utf8'),
+      });
     });
-    request.on('error', reject);
-    request.setTimeout(timeoutMs, () => request.destroy(new Error('Discovery request timed out.')));
-    request.end();
+    socket.on('secureConnect', () => {
+      const lines = [
+        `GET ${target.pathname + target.search} HTTP/1.1`,
+        `Host: ${target.hostname}`,
+        ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+        'Connection: close',
+        '', '',
+      ];
+      socket.write(lines.join('\r\n'));
+    });
   });
+}
+
+function decodeChunked(buffer) {
+  const parts = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const lineEnd = buffer.indexOf('\r\n', offset);
+    if (lineEnd < 0) break;
+    const size = parseInt(buffer.subarray(offset, lineEnd).toString('latin1'), 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+    parts.push(buffer.subarray(lineEnd + 2, lineEnd + 2 + size));
+    offset = lineEnd + 2 + size + 2;
+  }
+  return Buffer.concat(parts);
 }
 
 // Host discovery follows the observed MT5 web-terminal announcement format.
@@ -171,12 +203,40 @@ export class Discovery {
         code: 'HOST_VERIFICATION_FAILED', exitCode: 3,
       });
     }
+    // A browser loads the terminal page's JS/CSS assets before it
+    // opens the WSS. Mirror that subresource traffic (best-effort,
+    // same egress) so the page-load → WSS sequence matches a real
+    // terminal visit instead of a bare socket upgrade.
+    await this.fetchPageAssets(page, url, timeoutMs).catch(() => {});
     return (params.servers || [])
       .filter((entry) => entry?.server)
       .map((entry) => ({
         host, port, path: terminalPath, server: entry.server,
         broker: params.broker?.name || '', build: Number(params.build || 0),
       }));
+  }
+
+  async fetchPageAssets(page, pageUrl, timeoutMs) {
+    const assets = [...String(page).matchAll(/<(?:script|link)[^>]+(?:src|href)=["']([^"']+)["']/gi)]
+      .map((match) => match[1])
+      .filter((href) => /\.(?:js|css|wasm)(?:\?|$)/i.test(href))
+      .slice(0, 8);
+    const headers = {
+      ...browserPageHeaders(this.env),
+      accept: '*/*',
+      referer: pageUrl,
+      'sec-fetch-dest': 'script',
+      'sec-fetch-mode': 'no-cors',
+      'sec-fetch-site': 'same-origin',
+    };
+    delete headers['sec-fetch-user'];
+    delete headers['upgrade-insecure-requests'];
+    for (const href of assets) {
+      const assetUrl = new URL(href, pageUrl).toString();
+      const response = await proxiedFetch(assetUrl, { headers, timeoutMs, env: this.env })
+        || await this.fetch(assetUrl, { headers, signal: AbortSignal.timeout(timeoutMs) }).catch(() => null);
+      await response?.text?.().catch(() => {});
+    }
   }
 
   async resolve({ server, host, endpoint } = {}) {
