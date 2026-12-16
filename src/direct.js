@@ -82,6 +82,11 @@ export class DirectBackend {
     return {
       connected: Boolean(this.session?.isOpen),
       logged_in: this.loggedIn,
+      // How the current session authenticated: 'token' means the stored
+      // session resumed (no new password login on the broker log),
+      // 'password' means a fresh login happened. Surfaced so login
+      // churn is provable instead of guessed.
+      auth_method: this.lastAuthMethod || null,
       login: this.auth.loginId || this.auth.configuredLogin() || null,
       server: this.endpoint?.server || this.env.MT5_SERVER || null,
       host: this.endpoint?.host || null,
@@ -136,6 +141,7 @@ export class DirectBackend {
         this.auth.cookie = this.session.cookie;
         this.auth.acceptLogin(login, this.endpoint.server, frame.payload, this.endpoint.host);
         this.loggedIn = true;
+        this.lastAuthMethod = 'token';
         return 'token';
       }
       if (!frame) {
@@ -162,6 +168,7 @@ export class DirectBackend {
     this.auth.cookie = this.session.cookie;
     this.auth.acceptLogin(login, this.endpoint.server, frame.payload, this.endpoint.host);
     this.loggedIn = true;
+    this.lastAuthMethod = 'password';
     return 'password';
   }
 
@@ -200,6 +207,7 @@ export class DirectBackend {
         this.endpoint = endpoint;
         this.session = this.sessionFactory(endpoint, {
           timeoutMs: this.timeoutMs,
+          env: this.env,
           onFrame: (frame) => this.dispatch(frame),
         });
         await this.session.connect(this.auth.cookie);

@@ -106,8 +106,9 @@ func fetchTerminalPage(ctx context.Context, url string, clients []*http.Client) 
 			if err != nil {
 				return nil, err
 			}
-			request.Header.Set("User-Agent", "mt-used-go direct-protocol")
+			request.Header.Set("User-Agent", userAgent())
 			request.Header.Set("Accept", "text/html,application/xhtml+xml")
+			request.Header.Set("Accept-Language", "en-US,en;q=0.9")
 			response, err := client.Do(request)
 			if err == nil {
 				return response, nil

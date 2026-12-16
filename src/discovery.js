@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MtUseError } from './errors.js';
+import { userAgent } from './transport.js';
 
 // Host discovery follows the observed MT5 web-terminal announcement format.
 // It is a plain HTTPS network request: no browser, no remote JS execution.
@@ -117,7 +118,11 @@ export class Discovery {
       response = await this.fetch(url, {
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
-        headers: { 'user-agent': 'mt-use/0.2 direct-protocol' },
+        headers: {
+          'user-agent': userAgent(this.env),
+          accept: 'text/html,application/xhtml+xml',
+          'accept-language': 'en-US,en;q=0.9',
+        },
       });
     } catch (error) {
       throw new MtUseError(`Could not verify MT5 host ${host}:${port}: ${error.message}`, {

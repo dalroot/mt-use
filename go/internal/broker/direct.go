@@ -192,6 +192,10 @@ func (d *DirectSession) authenticate(ctx context.Context) error {
 		}
 		if frame != nil && frame.Status == 0 {
 			d.acceptLoginFrame(frame)
+			// Surface how the session authenticated so login churn is
+			// provable: "token" = resumed, no new password login on
+			// the broker log; "password" = a fresh login happened.
+			d.emit("authenticated", map[string]any{"method": "token", "server": d.endpoint.Server})
 			return nil
 		}
 		// Explicit rejection: token is dead. Drop it and fall through to
@@ -215,6 +219,7 @@ func (d *DirectSession) authenticate(ctx context.Context) error {
 		return fmt.Errorf("MT5 direct login failed status=%d", status)
 	}
 	d.acceptLoginFrame(frame)
+	d.emit("authenticated", map[string]any{"method": "password", "server": d.endpoint.Server})
 	return nil
 }
 

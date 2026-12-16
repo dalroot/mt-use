@@ -21,6 +21,49 @@ import (
 	"github.com/mt-use/mtused/internal/protocol"
 )
 
+// defaultUserAgent mirrors the Node client (src/transport.js): the
+// broker edge and prop-firm analytics fingerprint the HTTP layer of the
+// WSS upgrade, and a bot-looking User-Agent marked every connection as
+// automation. Present the Windows Chrome identity a human MT5 web
+// terminal presents; MT_USE_USER_AGENT overrides it. The value is part
+// of the stable device identity and must not change between restarts.
+const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+func userAgent() string {
+	if ua := strings.TrimSpace(os.Getenv("MT_USE_USER_AGENT")); ua != "" {
+		return ua
+	}
+	return defaultUserAgent
+}
+
+func wsUpgradeLines(endpoint Endpoint, key, cookie string) []string {
+	host := endpoint.Host
+	if endpoint.Port != 443 {
+		host = net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))
+	}
+	path := endpoint.Path
+	if path == "" {
+		path = "/terminal"
+	}
+	origin := "https://" + host
+	lines := []string{
+		"GET " + path + " HTTP/1.1",
+		"Host: " + host,
+		"Upgrade: websocket",
+		"Connection: Upgrade",
+		"Sec-WebSocket-Key: " + key,
+		"Sec-WebSocket-Version: 13",
+		"User-Agent: " + userAgent(),
+		"Origin: " + origin,
+		"Referer: " + origin + path,
+		"Accept-Language: en-US,en;q=0.9",
+	}
+	if cookie != "" {
+		lines = append(lines, "Cookie: "+cookie)
+	}
+	return lines
+}
+
 type wsTransport struct {
 	conn     net.Conn
 	reader   *bufio.Reader
@@ -140,17 +183,7 @@ func openWS(ctx context.Context, endpoint Endpoint, cookie string, onBinary func
 		return nil, err
 	}
 	key := base64.StdEncoding.EncodeToString(keyBytes)
-	host := endpoint.Host
-	if endpoint.Port != 443 {
-		host = net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))
-	}
-	lines := []string{
-		"GET " + endpoint.Path + " HTTP/1.1", "Host: " + host, "Upgrade: websocket", "Connection: Upgrade",
-		"Sec-WebSocket-Key: " + key, "Sec-WebSocket-Version: 13", "User-Agent: mt-used-go direct-protocol",
-	}
-	if cookie != "" {
-		lines = append(lines, "Cookie: "+cookie)
-	}
+	lines := wsUpgradeLines(endpoint, key, cookie)
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	if _, err := io.WriteString(conn, strings.Join(lines, "\r\n")+"\r\n\r\n"); err != nil {
 		return nil, err

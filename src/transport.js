@@ -5,6 +5,40 @@ import { AesCipher, INITIAL_KEY, decodeFrame, encodeFrame } from './crypto.js';
 import { CMD } from './protocol.js';
 import { MtUseError, timeoutError } from './errors.js';
 
+// The broker edge and prop-firm analytics fingerprint the HTTP layer of
+// the WSS upgrade. A bot-looking User-Agent ("mt-use/0.2 direct-protocol")
+// marked every connection as automation even when the protocol login
+// resumed the same device. Present the same identity a human MT5 web
+// terminal on Windows presents: a Windows Chrome User-Agent plus the
+// Origin/Referer/Accept-Language headers a browser sends. The value is
+// stable across restarts (it is part of the device identity) and can be
+// overridden with MT_USE_USER_AGENT.
+export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export function userAgent(env = process.env) {
+  return String(env.MT_USE_USER_AGENT || '').trim() || DEFAULT_USER_AGENT;
+}
+
+export function upgradeRequestLines(endpoint, key, cookie, env = process.env) {
+  const { host, port, path } = endpoint;
+  const hostHeader = port === 443 ? host : `${host}:${port}`;
+  const origin = `https://${hostHeader}`;
+  const lines = [
+    `GET ${path || '/terminal'} HTTP/1.1`,
+    `Host: ${hostHeader}`,
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    `Sec-WebSocket-Key: ${key}`,
+    'Sec-WebSocket-Version: 13',
+    `User-Agent: ${userAgent(env)}`,
+    `Origin: ${origin}`,
+    `Referer: ${origin}${path || '/terminal'}`,
+    'Accept-Language: en-US,en;q=0.9',
+  ];
+  if (cookie) lines.push(`Cookie: ${cookie}`);
+  return lines;
+}
+
 function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
   const mask = crypto.randomBytes(4);
   let header;
@@ -144,16 +178,7 @@ export class WssTransport {
       connectTls(this.endpoint, this.env, this.timeoutMs).then((socket) => {
         this.socket = socket;
         const sendUpgrade = () => {
-        const lines = [
-          `GET ${path || '/terminal'} HTTP/1.1`,
-          `Host: ${port === 443 ? host : `${host}:${port}`}`,
-          'Upgrade: websocket',
-          'Connection: Upgrade',
-          `Sec-WebSocket-Key: ${key}`,
-          'Sec-WebSocket-Version: 13',
-          'User-Agent: mt-use/0.2 direct-protocol',
-        ];
-        if (cookie) lines.push(`Cookie: ${cookie}`);
+        const lines = upgradeRequestLines(this.endpoint, key, cookie, this.env);
         this.socket.write(`${lines.join('\r\n')}\r\n\r\n`);
         };
         if (this.socket.authorized || this.socket.encrypted) sendUpgrade();
