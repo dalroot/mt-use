@@ -4,13 +4,13 @@
 # is read from a private credential file (0600), never from chat.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-if [ -z "${MT5_LOGIN:-}" ] && [ -f "run/.exness-demo-login" ]; then MT5_LOGIN="$(cat "run/.exness-demo-login")"; fi
-export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create run/.exness-demo-login}"
+RUN_DIR="${MT_USE_RUN_DIR:-run}"
+if [ -z "${MT5_LOGIN:-}" ] && [ -f "$RUN_DIR/.exness-demo-login" ]; then MT5_LOGIN="$(cat "$RUN_DIR/.exness-demo-login")"; fi
+export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create $RUN_DIR/.exness-demo-login}"
 export MT5_SERVER='Exness-MT5Trial16'
 export MT5_HOST=mt5trial16.exwebterm.com
 export MT_USE_ALLOW_TRADING=1
 export MT5_PASSWORD_FILE="${MT5_PASSWORD_FILE:-$PWD/run/.exness-demo-cred}"
-RUN_DIR="${MT_USE_RUN_DIR:-run}"
 SOCKET="$RUN_DIR/mtused-exness-demo.sock"
 LOG="$RUN_DIR/mtused-exness-demo.log"
 DAEMON_BIN="${MTUSED_GO_BIN:-./bin/mtused-go}"

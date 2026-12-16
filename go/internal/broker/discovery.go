@@ -106,9 +106,7 @@ func fetchTerminalPage(ctx context.Context, url string, clients []*http.Client) 
 			if err != nil {
 				return nil, err
 			}
-			request.Header.Set("User-Agent", userAgent())
-			request.Header.Set("Accept", "text/html,application/xhtml+xml")
-			request.Header.Set("Accept-Language", "en-US,en;q=0.9")
+			browserPageHeaders(request.Header)
 			response, err := client.Do(request)
 			if err == nil {
 				return response, nil
@@ -161,6 +159,14 @@ func inspectEndpoint(ctx context.Context, host string, port int, path string) ([
 }
 
 func ResolveEndpoint(ctx context.Context) (Endpoint, error) {
+	return resolveEndpoint(ctx, "")
+}
+
+// resolveEndpoint prefers preferredHost (the host that minted the
+// persisted token) over the builtin registry address when no explicit
+// MT5_HOST/MT5_ENDPOINT is configured: resuming on a different
+// announced host risks a token rejection and a forced password login.
+func resolveEndpoint(ctx context.Context, preferredHost string) (Endpoint, error) {
 	wanted := os.Getenv("MT5_SERVER")
 	if raw := os.Getenv("MT5_ENDPOINT"); raw != "" {
 		parsed, err := url.Parse(raw)
@@ -203,6 +209,9 @@ func ResolveEndpoint(ctx context.Context) (Endpoint, error) {
 		return Endpoint{}, fmt.Errorf("host does not announce server %s", wanted)
 	}
 	address, ok := builtinServers[wanted]
+	if preferredHost != "" {
+		address, ok = preferredHost, true
+	}
 	if !ok {
 		return Endpoint{}, fmt.Errorf("MT5_SERVER is required or unknown; set MT5_HOST/MT5_ENDPOINT")
 	}

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { AesCipher, INITIAL_KEY, decodeFrame, encodeFrame } from './crypto.js';
 import { CMD } from './protocol.js';
 import { MtUseError, timeoutError } from './errors.js';
@@ -8,32 +9,55 @@ import { MtUseError, timeoutError } from './errors.js';
 // The broker edge and prop-firm analytics fingerprint the HTTP layer of
 // the WSS upgrade. A bot-looking User-Agent ("mt-use/0.2 direct-protocol")
 // marked every connection as automation even when the protocol login
-// resumed the same device. Present the same identity a human MT5 web
-// terminal on Windows presents: a Windows Chrome User-Agent plus the
-// Origin/Referer/Accept-Language headers a browser sends. The value is
-// stable across restarts (it is part of the device identity) and can be
-// overridden with MT_USE_USER_AGENT.
+// resumed the same device. Present exactly what Chrome on Windows sends
+// for a WebSocket upgrade — same header set, same order (captured
+// Chromium handshake): note Chrome sends NO Referer, Accept-Language,
+// Sec-CH-UA or Sec-Fetch on a WS upgrade; those belong to the discovery
+// page GET. The identity is stable across restarts (it is part of the
+// device identity) and MT_USE_USER_AGENT overrides the UA string.
 export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export function userAgent(env = process.env) {
   return String(env.MT_USE_USER_AGENT || '').trim() || DEFAULT_USER_AGENT;
 }
 
+// Browser navigation headers for the discovery page GET — the one
+// request where Chrome does send client hints and Sec-Fetch headers.
+// The Sec-CH-UA major is derived from the UA so the two never disagree.
+export function browserPageHeaders(env = process.env) {
+  const ua = userAgent(env);
+  const major = ua.match(/Chrome\/(\d+)/)?.[1] || '131';
+  return {
+    'user-agent': ua,
+    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+    'accept-language': 'en-US,en;q=0.9',
+    'sec-ch-ua': `"Google Chrome";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+    'sec-fetch-dest': 'document',
+    'sec-fetch-mode': 'navigate',
+    'sec-fetch-site': 'none',
+    'sec-fetch-user': '?1',
+    'upgrade-insecure-requests': '1',
+  };
+}
+
 export function upgradeRequestLines(endpoint, key, cookie, env = process.env) {
   const { host, port, path } = endpoint;
   const hostHeader = port === 443 ? host : `${host}:${port}`;
-  const origin = `https://${hostHeader}`;
   const lines = [
     `GET ${path || '/terminal'} HTTP/1.1`,
     `Host: ${hostHeader}`,
-    'Upgrade: websocket',
     'Connection: Upgrade',
-    `Sec-WebSocket-Key: ${key}`,
-    'Sec-WebSocket-Version: 13',
+    'Pragma: no-cache',
+    'Cache-Control: no-cache',
     `User-Agent: ${userAgent(env)}`,
-    `Origin: ${origin}`,
-    `Referer: ${origin}${path || '/terminal'}`,
-    'Accept-Language: en-US,en;q=0.9',
+    'Upgrade: websocket',
+    `Origin: https://${hostHeader}`,
+    'Sec-WebSocket-Version: 13',
+    'Accept-Encoding: gzip, deflate, br, zstd',
+    `Sec-WebSocket-Key: ${key}`,
+    'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits',
   ];
   if (cookie) lines.push(`Cookie: ${cookie}`);
   return lines;
@@ -249,6 +273,7 @@ export class WssTransport {
       const first = this.buffer[0];
       const second = this.buffer[1];
       const fin = Boolean(first & 0x80);
+      const rsv1 = Boolean(first & 0x40);
       const opcode = first & 0x0f;
       const masked = Boolean(second & 0x80);
       let length = second & 0x7f;
@@ -290,17 +315,41 @@ export class WssTransport {
           const message = Buffer.concat(this.fragments);
           this.fragments = [];
           this.fragmentOpcode = null;
-          this.onMessage?.(message);
+          this.deliverMessage(message, this.fragmentCompressed);
+          this.fragmentCompressed = false;
         }
         continue;
       }
       if (opcode === 0x1 || opcode === 0x2) {
-        if (fin) this.onMessage?.(payload);
+        if (fin) this.deliverMessage(payload, rsv1);
         else {
           this.fragmentOpcode = opcode;
+          this.fragmentCompressed = rsv1;
           this.fragments = [payload];
         }
       }
+    }
+  }
+
+  // permessage-deflate (RFC 7692): RSV1 on the first frame of a message
+  // marks the whole message as raw-deflate compressed with the
+  // 00 00 FF FF tail stripped. Chrome offers the extension on every
+  // upgrade; a gateway that accepts it may compress, so inflate here.
+  deliverMessage(message, compressed) {
+    if (!compressed) {
+      this.onMessage?.(message);
+      return;
+    }
+    try {
+      // Z_SYNC_FLUSH: a sync-flushed stream has no final block, so a
+      // plain inflateRawSync (Z_FINISH) throws "unexpected end of file".
+      const inflated = zlib.inflateRawSync(
+        Buffer.concat([message, Buffer.from([0x00, 0x00, 0xff, 0xff])]),
+        { finishFlush: zlib.constants.Z_SYNC_FLUSH },
+      );
+      this.onMessage?.(inflated);
+    } catch {
+      this.close();
     }
   }
 

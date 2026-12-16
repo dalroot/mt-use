@@ -2,11 +2,15 @@ package broker
 
 import (
 	"bufio"
+	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
-	"crypto/tls"
 	"encoding/base64"
+	"net/http"
+
+	utls "github.com/refraction-networking/utls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -36,6 +40,40 @@ func userAgent() string {
 	return defaultUserAgent
 }
 
+// browserPageHeaders sets the Chrome navigation header set for the
+// discovery page GET — the one request where Chrome sends client
+// hints and Sec-Fetch headers. The Sec-CH-UA major is derived from
+// the UA so the two never disagree.
+func browserPageHeaders(header http.Header) {
+	ua := userAgent()
+	major := "131"
+	if i := strings.Index(ua, "Chrome/"); i >= 0 {
+		rest := ua[i+len("Chrome/"):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end > 0 {
+			major = rest[:end]
+		}
+	}
+	header.Set("User-Agent", ua)
+	header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
+	header.Set("Accept-Language", "en-US,en;q=0.9")
+	header.Set("Sec-Ch-Ua", fmt.Sprintf(`"Google Chrome";v="%s", "Chromium";v="%s", "Not_A Brand";v="24"`, major, major))
+	header.Set("Sec-Ch-Ua-Mobile", "?0")
+	header.Set("Sec-Ch-Ua-Platform", `"Windows"`)
+	header.Set("Sec-Fetch-Dest", "document")
+	header.Set("Sec-Fetch-Mode", "navigate")
+	header.Set("Sec-Fetch-Site", "none")
+	header.Set("Sec-Fetch-User", "?1")
+	header.Set("Upgrade-Insecure-Requests", "1")
+}
+
+// wsUpgradeLines reproduces Chrome's WebSocket upgrade exactly — same
+// header set, same order (captured Chromium handshake). Chrome sends
+// NO Referer, Accept-Language, Sec-CH-UA or Sec-Fetch on a WS upgrade;
+// those belong to the discovery page GET.
 func wsUpgradeLines(endpoint Endpoint, key, cookie string) []string {
 	host := endpoint.Host
 	if endpoint.Port != 443 {
@@ -45,18 +83,19 @@ func wsUpgradeLines(endpoint Endpoint, key, cookie string) []string {
 	if path == "" {
 		path = "/terminal"
 	}
-	origin := "https://" + host
 	lines := []string{
 		"GET " + path + " HTTP/1.1",
 		"Host: " + host,
-		"Upgrade: websocket",
 		"Connection: Upgrade",
-		"Sec-WebSocket-Key: " + key,
-		"Sec-WebSocket-Version: 13",
+		"Pragma: no-cache",
+		"Cache-Control: no-cache",
 		"User-Agent: " + userAgent(),
-		"Origin: " + origin,
-		"Referer: " + origin + path,
-		"Accept-Language: en-US,en;q=0.9",
+		"Upgrade: websocket",
+		"Origin: https://" + host,
+		"Sec-WebSocket-Version: 13",
+		"Accept-Encoding: gzip, deflate, br, zstd",
+		"Sec-WebSocket-Key: " + key,
+		"Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits",
 	}
 	if cookie != "" {
 		lines = append(lines, "Cookie: "+cookie)
@@ -102,6 +141,18 @@ func proxyURL(host string) (*url.URL, error) {
 }
 
 func dialTLS(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
+	raw, err := dialRaw(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return wrapTLS(ctx, endpoint, raw)
+}
+
+func redialRaw(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
+	return dialRaw(ctx, endpoint)
+}
+
+func dialRaw(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
 	proxy, err := proxyURL(endpoint.Host)
 	if err != nil {
 		return nil, err
@@ -158,10 +209,42 @@ func dialTLS(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	tlsConn := tls.Client(raw, &tls.Config{ServerName: endpoint.Host, MinVersion: tls.VersionTLS12})
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	return raw, nil
+}
+
+func wrapTLS(ctx context.Context, endpoint Endpoint, raw net.Conn) (net.Conn, error) {
+	// Chrome TLS impersonation via uTLS: Go's crypto/tls ClientHello
+	// (no GREASE, fixed extension order, no ALPS/ECH) is instantly
+	// distinguishable from Chrome's by JA4, and gateways behind
+	// fingerprinting edges can see it. HelloChrome_Auto reproduces
+	// Chrome's ClientHello including GREASE and per-connection
+	// extension shuffling. ALPN offers h2 first like Chrome; MT5
+	// gateways select http/1.1 for the WS upgrade. If a gateway ever
+	// selects h2, retry once offering http/1.1 only.
+	handshake := func(nextProtos []string) (net.Conn, string, error) {
+		uconn := utls.UClient(raw, &utls.Config{ServerName: endpoint.Host, NextProtos: nextProtos}, utls.HelloChrome_Auto)
+		if err := uconn.HandshakeContext(ctx); err != nil {
+			return nil, "", err
+		}
+		return uconn, uconn.ConnectionState().NegotiatedProtocol, nil
+	}
+	tlsConn, negotiated, err := handshake([]string{"h2", "http/1.1"})
+	if err != nil {
 		_ = raw.Close()
 		return nil, err
+	}
+	if negotiated == "h2" {
+		_ = tlsConn.Close()
+		raw2, err := redialRaw(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		raw = raw2
+		tlsConn, _, err = handshake([]string{"http/1.1"})
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
 	}
 	return tlsConn, nil
 }
@@ -266,8 +349,38 @@ func (t *wsTransport) sendBinary(payload []byte) error {
 	return err
 }
 
+// inflateMessage reverses permessage-deflate (RFC 7692): RSV1 on the
+// first frame of a message marks the whole message as raw-deflate with
+// the 00 00 FF FF tail stripped. Chrome offers the extension on every
+// upgrade; a gateway that accepts it may compress, so inflate here.
+func inflateMessage(message []byte) ([]byte, error) {
+	reader := flate.NewReader(bytes.NewReader(append(append([]byte(nil), message...), 0x00, 0x00, 0xff, 0xff)))
+	defer reader.Close()
+	// A sync-flushed deflate stream has no final block, so the reader
+	// ends with EOF/UnexpectedEOF after delivering every byte; both
+	// mean "complete message" here, not corruption.
+	out, err := io.ReadAll(reader)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return out, nil
+	}
+	return out, err
+}
+
+func (t *wsTransport) deliver(message []byte, compressed bool) {
+	if compressed {
+		inflated, err := inflateMessage(message)
+		if err != nil {
+			t.fail(fmt.Errorf("permessage-deflate inflate failed: %w", err))
+			return
+		}
+		message = inflated
+	}
+	t.onBinary(message)
+}
+
 func (t *wsTransport) readLoop() {
 	var fragments []byte
+	fragmentCompressed := false
 	for {
 		header := make([]byte, 2)
 		if _, err := io.ReadFull(t.reader, header); err != nil {
@@ -275,6 +388,7 @@ func (t *wsTransport) readLoop() {
 			return
 		}
 		fin := header[0]&0x80 != 0
+		rsv1 := header[0]&0x40 != 0
 		opcode := header[0] & 0x0f
 		masked := header[1]&0x80 != 0
 		length := uint64(header[1] & 0x7f)
@@ -327,14 +441,16 @@ func (t *wsTransport) readLoop() {
 		case 0x0:
 			fragments = append(fragments, payload...)
 			if fin {
-				t.onBinary(fragments)
+				t.deliver(fragments, fragmentCompressed)
 				fragments = nil
+				fragmentCompressed = false
 			}
 		case 0x1, 0x2:
 			if fin {
-				t.onBinary(payload)
+				t.deliver(payload, rsv1)
 			} else {
 				fragments = append([]byte(nil), payload...)
+				fragmentCompressed = rsv1
 			}
 		}
 	}

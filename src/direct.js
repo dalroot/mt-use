@@ -1,5 +1,5 @@
 import { AuthState } from './auth.js';
-import { usableToken } from './session-state.js';
+import { loadSessionState, usableToken } from './session-state.js';
 import { Discovery } from './discovery.js';
 import { MtUseError, unsupportedError, validationError } from './errors.js';
 import {
@@ -56,9 +56,20 @@ export class DirectBackend {
 
   async initialize(params = {}) {
     if (this.session?.isOpen) return this.connectionInfo();
+    // Pin the broker host that minted the persisted token: resuming on
+    // a different announced host risks a token rejection, and a
+    // rejection forces the one password login we exist to avoid.
+    let preferredHost = params.host;
+    if (!preferredHost && !params.endpoint && !this.env.MT5_HOST && !this.env.MT5_ENDPOINT) {
+      const login = this.auth.configuredLogin(params);
+      const serverName = params.server || this.env.MT5_SERVER || '';
+      if (login && serverName) {
+        preferredHost = loadSessionState(this.env, serverName, login)?.host || undefined;
+      }
+    }
     this.endpoint = await this.discovery.resolve({
       server: params.server,
-      host: params.host,
+      host: preferredHost,
       endpoint: params.endpoint,
     });
     // Load the persisted resume identity (token/cookie/device) before
@@ -97,6 +108,18 @@ export class DirectBackend {
   }
 
   dispatch(frame) {
+    if (frame.cmd === CMD.LOGIN_STATUS) {
+      // Cmd 15: server forced-logout / session-expiry push. The
+      // session is dead server-side; stop the heartbeat and do NOT
+      // auto-reconnect or re-login — hammering a fresh login after a
+      // forced logout is the churn prop analytics punish.
+      this.sessionDead = true;
+      this.loggedIn = false;
+      this.lastError = { code: 'SESSION_DEAD', message: 'server forced logout (cmd 15); not re-logging in automatically' };
+      this.stopHeartbeat();
+      this.session?.close();
+      return;
+    }
     if (frame.cmd === CMD.TICK) {
       for (const tick of parseTicks(frame.payload, this.taMap)) {
         tick.received_at = Date.now();
@@ -233,7 +256,7 @@ export class DirectBackend {
         this.heartbeatFailures = 0;
       } catch {
         this.heartbeatFailures += 1;
-        if (autoReconnect && this.heartbeatFailures >= 2) {
+        if (autoReconnect && !this.sessionDead && this.heartbeatFailures >= 2) {
           this.heartbeatFailures = 0;
           await this.reconnect().catch(() => {});
         }

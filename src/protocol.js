@@ -4,7 +4,7 @@ import zlib from 'node:zlib';
 // the MIT-licensed mt5direct documentation/source. See NOTICE.md.
 export const CMD = Object.freeze({
   HELLO: 0, LOGOUT: 2, ACCOUNT: 3, INIT_TRADING: 4, HISTORY: 5,
-  SUBSCRIBE: 7, TICK: 8, SYMBOL_TYPES: 9, TRADE_TRANSACTION: 10,
+  SUBSCRIBE: 7, TICK: 8, SYMBOL_TYPES: 9, TRADE_TRANSACTION: 10, LOGIN_STATUS: 15,
   CANDLES: 11, TRADE: 12, RESOLVE: 18, TRADE_RESULT: 19,
   LOGIN: 28, SYMBOLS: 34, PING: 51,
 });

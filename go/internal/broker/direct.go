@@ -62,17 +62,27 @@ func timeframeValue(name string) (uint16, int, error) {
 }
 
 func (d *DirectSession) Start(ctx context.Context) error {
-	endpoint, err := ResolveEndpoint(ctx)
-	if err != nil {
-		return err
-	}
-	d.endpoint = endpoint
-	d.quotes = map[string]protocol.Tick{}
 	login, err := strconv.ParseUint(os.Getenv("MT5_LOGIN"), 10, 64)
 	if err != nil || login == 0 {
 		return errors.New("MT5_LOGIN is required")
 	}
 	d.login = login
+	// Pin the broker host from the persisted session when one exists: a
+	// token minted on one announced host may be rejected on another, and
+	// a rejection forces the one password login we exist to avoid. The
+	// supervisors also pin MT5_HOST; this covers runs without it.
+	preferredHost := ""
+	if server := os.Getenv("MT5_SERVER"); server != "" {
+		if state, serr := loadPersistedSession(login, server); serr == nil && state != nil {
+			preferredHost = state.Host
+		}
+	}
+	endpoint, err := resolveEndpoint(ctx, preferredHost)
+	if err != nil {
+		return err
+	}
+	d.endpoint = endpoint
+	d.quotes = map[string]protocol.Tick{}
 	// Resume identity first, like a human terminal: persisted session
 	// (token + cookie + device) wins, then the standalone device-ID file,
 	// and a new device identity is created only when neither exists.
@@ -101,8 +111,18 @@ func (d *DirectSession) Start(ctx context.Context) error {
 	d.session = newMT5Session(endpoint, d.dispatch)
 	d.wireOnClose(d.session)
 	d.session.cookie = d.cookie
-	if err := d.session.connect(ctx); err != nil {
+	// A failed Start must not leak a half-open session: the daemon
+	// retries Start in-process, and a leaked connected session would
+	// mean a second broker connection (and login) beside the retry.
+	fail := func(err error) error {
+		if d.session != nil {
+			d.session.close()
+			d.session = nil
+		}
 		return err
+	}
+	if err := d.session.connect(ctx); err != nil {
+		return fail(err)
 	}
 	d.cookie = d.session.cookie
 	if usableToken(d.token) {
@@ -111,17 +131,17 @@ func (d *DirectSession) Start(ctx context.Context) error {
 		d.persistSession()
 	}
 	if err := d.authenticate(ctx); err != nil {
-		return err
+		return fail(err)
 	}
 	d.symbolInfos = map[string]protocol.SymbolInfo{}
 	if err := d.refreshSymbols(ctx); err != nil {
-		return err
+		return fail(err)
 	}
 	if err := d.detectServerOffset(ctx); err != nil {
-		return err
+		return fail(err)
 	}
 	if _, err := d.Snapshot(ctx); err != nil {
-		return err
+		return fail(err)
 	}
 	d.startHeartbeat()
 	return nil
@@ -231,7 +251,10 @@ func (d *DirectSession) emit(eventType string, payload any) {
 }
 func (d *DirectSession) startHeartbeat() {
 	d.stopHeartbeat = make(chan struct{})
-	interval := 10 * time.Second
+	// 30s is the convergent heartbeat of the reference clients
+	// (mt5direct, pymt5) and the Node client; a faster cadence is
+	// itself a behavioral fingerprint.
+	interval := 30 * time.Second
 	if raw := os.Getenv("MT_USE_HEARTBEAT_MS"); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1000 {
 			interval = time.Duration(parsed) * time.Millisecond
@@ -254,7 +277,12 @@ func (d *DirectSession) startHeartbeat() {
 					continue
 				}
 				failures++
-				if failures >= 1 {
+				// One missed ping is network weather, not a dead
+				// session: reconnecting on the first failure turns
+				// every blip into a fresh WSS upgrade and login
+				// frame on the broker log. Require two consecutive
+				// failures (the mt5direct rule) first.
+				if failures >= 2 {
 					failures = 0
 					if err := d.reconnect(context.Background()); err != nil {
 						d.emit("connection_error", map[string]any{"error": err.Error()})
@@ -305,6 +333,23 @@ func (d *DirectSession) reconnect(ctx context.Context) error {
 }
 
 func (d *DirectSession) dispatch(frame *protocol.Frame) {
+	if frame.Cmd == protocol.CmdLoginStatus {
+		// Cmd 15 is the server's forced-logout / session-expiry push:
+		// the session is dead server-side. Stop the heartbeat and do
+		// NOT auto-reconnect or re-login — hammering a fresh login
+		// after a forced logout is exactly the churn prop analytics
+		// punish. Surface it and let the operator decide.
+		d.closing = true
+		if d.stopHeartbeat != nil {
+			close(d.stopHeartbeat)
+			d.stopHeartbeat = nil
+		}
+		d.emit("session_dead", map[string]any{"reason": "login_status_push", "status": frame.Status})
+		if d.session != nil {
+			d.session.close()
+		}
+		return
+	}
 	if frame.Cmd == protocol.CmdTradeTransaction {
 		leverage := uint32(0)
 		if d.account != nil {
@@ -838,6 +883,7 @@ func (d *DirectSession) Close() error {
 	d.persistSession()
 	if d.stopHeartbeat != nil {
 		close(d.stopHeartbeat)
+		d.stopHeartbeat = nil
 	}
 	if d.session != nil {
 		d.session.close()

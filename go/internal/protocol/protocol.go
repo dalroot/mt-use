@@ -24,6 +24,7 @@ const (
 	CmdTick             uint16 = 8
 	CmdSymbolTypes      uint16 = 9
 	CmdTradeTransaction uint16 = 10
+	CmdLoginStatus      uint16 = 15
 	CmdCandles          uint16 = 11
 	CmdTrade            uint16 = 12
 	CmdResolve          uint16 = 18

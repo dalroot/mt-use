@@ -153,15 +153,26 @@ test('resume state paths anchor to the package run dir, not the CWD', () => {
   }
 });
 
-test('WSS upgrade presents a Windows browser identity, not a bot', () => {
+test('WSS upgrade matches Chrome exactly: header set and order', () => {
   const lines = upgradeRequestLines(
     { host: 'terminal.example.com', port: 443, path: '/terminal' }, 'dGhlIHNhbXBsZSBub25jZQ==', 'wt_dtoken=abc', {},
   );
+  assert.deepEqual(lines, [
+    'GET /terminal HTTP/1.1',
+    'Host: terminal.example.com',
+    'Connection: Upgrade',
+    'Pragma: no-cache',
+    'Cache-Control: no-cache',
+    'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Upgrade: websocket',
+    'Origin: https://terminal.example.com',
+    'Sec-WebSocket-Version: 13',
+    'Accept-Encoding: gzip, deflate, br, zstd',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits',
+    'Cookie: wt_dtoken=abc',
+  ]);
   const head = lines.join('\r\n');
-  assert.match(head, /User-Agent: Mozilla\/5\.0 \(Windows NT 10\.0; Win64; x64\)/);
-  assert.doesNotMatch(head, /mt-use|direct-protocol/);
-  assert.match(head, /Origin: https:\/\/terminal\.example\.com/);
-  assert.match(head, /Referer: https:\/\/terminal\.example\.com\/terminal/);
-  assert.match(head, /Cookie: wt_dtoken=abc/);
+  assert.doesNotMatch(head, /mt-use|direct-protocol|Referer|Accept-Language|Sec-CH-UA|Sec-Fetch/);
   assert.equal(userAgent({ MT_USE_USER_AGENT: 'Custom/1.0' }), 'Custom/1.0', 'env override wins');
 });

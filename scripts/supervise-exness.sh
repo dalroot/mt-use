@@ -14,13 +14,13 @@
 # what bring it back afterwards.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-if [ -z "${MT5_LOGIN:-}" ] && [ -f "run/.exness-login" ]; then MT5_LOGIN="$(cat "run/.exness-login")"; fi
-export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create run/.exness-login}"
+RUN_DIR="${MT_USE_RUN_DIR:-run}"
+if [ -z "${MT5_LOGIN:-}" ] && [ -f "$RUN_DIR/.exness-login" ]; then MT5_LOGIN="$(cat "$RUN_DIR/.exness-login")"; fi
+export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create $RUN_DIR/.exness-login}"
 export MT5_SERVER='Exness-MT5Real34'
 export MT5_HOST=mt5real34.exwebterm.com
 export MT_USE_ALLOW_TRADING=1
 export MT5_PASSWORD_FILE="${MT5_PASSWORD_FILE:-$PWD/run/.exness-cred}"
-RUN_DIR="${MT_USE_RUN_DIR:-run}"
 SOCKET="$RUN_DIR/mtused-exness.sock"
 LOG="$RUN_DIR/mtused-exness.log"
 DAEMON_BIN="${MTUSED_GO_BIN:-./bin/mtused-go}"
