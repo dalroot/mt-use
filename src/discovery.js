@@ -1,8 +1,41 @@
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { MtUseError } from './errors.js';
-import { browserPageHeaders } from './transport.js';
+import { browserPageHeaders, openProxyTunnel, proxyForHost } from './transport.js';
+
+// Discovery must leave from the same egress as the WSS: fetching the
+// terminal page from the VM's rotating direct egress while the WSS
+// runs through the stable tunnel would show the broker two different
+// IPs for one session. When a proxy is configured, fetch through it.
+async function proxiedFetch(url, { headers, timeoutMs, env }) {
+  const target = new URL(url);
+  const proxy = proxyForHost(env, target.hostname);
+  if (!proxy) return null;
+  const port = Number(target.port || 443);
+  const tunnel = await openProxyTunnel(proxy, target.hostname, port, timeoutMs);
+  const socket = tls.connect({ socket: tunnel, servername: target.hostname, rejectUnauthorized: true });
+  return new Promise((resolve, reject) => {
+    const request = https.request({
+      host: target.hostname, port, path: target.pathname + target.search,
+      method: 'GET', headers, agent: false,
+      createConnection: () => socket,
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve({
+        ok: response.statusCode >= 200 && response.statusCode < 300,
+        status: response.statusCode,
+        text: async () => Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    request.on('error', reject);
+    request.setTimeout(timeoutMs, () => request.destroy(new Error('Discovery request timed out.')));
+    request.end();
+  });
+}
 
 // Host discovery follows the observed MT5 web-terminal announcement format.
 // It is a plain HTTPS network request: no browser, no remote JS execution.
@@ -115,11 +148,12 @@ export class Discovery {
     const url = `https://${host}:${port}${terminalPath}`;
     let response;
     try {
-      response = await this.fetch(url, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: browserPageHeaders(this.env),
-      });
+      response = await proxiedFetch(url, { headers: browserPageHeaders(this.env), timeoutMs, env: this.env })
+        || await this.fetch(url, {
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: browserPageHeaders(this.env),
+        });
     } catch (error) {
       throw new MtUseError(`Could not verify MT5 host ${host}:${port}: ${error.message}`, {
         code: 'HOST_VERIFICATION_FAILED', exitCode: 3,

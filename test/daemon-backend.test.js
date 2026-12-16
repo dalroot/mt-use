@@ -62,6 +62,33 @@ test('client selects the daemon backend when a socket exists', async (t) => {
   await client.close();
 });
 
+test('SOCKS5 tunnel sends a domain target (remote DNS)', async (t) => {
+  const { openProxyTunnel, proxyForHost } = await import('../src/transport.js');
+  let target = null;
+  const server = net.createServer((socket) => {
+    let stage = 0;
+    socket.on('data', (chunk) => {
+      if (stage === 0) {
+        stage = 1;
+        socket.write(Buffer.from([5, 0]));
+        return;
+      }
+      const hostLength = chunk[4];
+      target = chunk.subarray(5, 5 + hostLength).toString();
+      socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0x1f, 0x90]));
+      socket.write('tunneled');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const proxy = proxyForHost({ MT_USE_PROXY: `socks5h://127.0.0.1:${server.address().port}` }, 'terminal.example.com');
+  const socket = await openProxyTunnel(proxy, 'terminal.example.com', 443, 5_000);
+  const received = await new Promise((resolve) => socket.once('data', (chunk) => resolve(chunk.toString())));
+  assert.equal(target, 'terminal.example.com');
+  assert.equal(received, 'tunneled');
+  socket.destroy();
+});
+
 test('permessage-deflate messages inflate back to the original frame', async () => {
   const { WssTransport } = await import('../src/transport.js');
   const transport = new WssTransport({ host: 'x', port: 443, path: '/terminal' });

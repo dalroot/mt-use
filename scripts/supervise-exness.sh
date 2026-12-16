@@ -20,6 +20,18 @@ export MT5_LOGIN="${MT5_LOGIN:?set MT5_LOGIN or create $RUN_DIR/.exness-login}"
 export MT5_SERVER='Exness-MT5Real34'
 export MT5_HOST=mt5real34.exwebterm.com
 export MT_USE_ALLOW_TRADING=1
+# Stable egress: route through the local SOCKS5 tunnel when it is up, so
+# the broker sees one fixed exit IP instead of this VM's rotating direct
+# egress (whose changes can invalidate the resume token). An explicit
+# MT_USE_PROXY always wins; MT_USE_PROXY=direct disables the tunnel.
+if [ -z "${MT_USE_PROXY:-}" ]; then
+  if (exec 3<>/dev/tcp/127.0.0.1/10808) 2>/dev/null; then
+    exec 3>&- 3<&-
+    export MT_USE_PROXY="socks5h://127.0.0.1:10808"
+  fi
+elif [ "${MT_USE_PROXY}" = "direct" ]; then
+  unset MT_USE_PROXY
+fi
 export MT5_PASSWORD_FILE="${MT5_PASSWORD_FILE:-$PWD/run/.exness-cred}"
 SOCKET="$RUN_DIR/mtused-exness.sock"
 LOG="$RUN_DIR/mtused-exness.log"

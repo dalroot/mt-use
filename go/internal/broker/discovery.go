@@ -65,6 +65,26 @@ func splitAddress(address string) (string, int, error) {
 
 func discoveryClients() []*http.Client {
 	redirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// When a proxy is configured, discovery must use it and only it:
+	// fetching the terminal page from the VM's rotating direct egress
+	// while the WSS runs through the stable tunnel would show the
+	// broker two different IPs for one session. The direct fallback
+	// below exists only for the no-proxy configuration.
+	if raw := os.Getenv("MT_USE_PROXY"); raw != "" {
+		if parsed, err := url.Parse(raw); err == nil {
+			return []*http.Client{{
+				Timeout:       10 * time.Second,
+				CheckRedirect: redirect,
+				Transport: &http.Transport{
+					Proxy:                 http.ProxyURL(parsed),
+					TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+					ForceAttemptHTTP2:     false,
+					TLSHandshakeTimeout:   10 * time.Second,
+					ResponseHeaderTimeout: 10 * time.Second,
+				},
+			}}
+		}
+	}
 	// Some broker hosts intermittently close the environment proxy tunnel
 	// (EOF on /terminal) while the same TLS-verified host answers directly.
 	// Try the configured proxy first, then a direct HTTP/1.1 connection.

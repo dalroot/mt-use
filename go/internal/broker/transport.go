@@ -140,6 +140,82 @@ func proxyURL(host string) (*url.URL, error) {
 	return parsed, nil
 }
 
+// socks5Connect performs a SOCKS5 CONNECT with a domain-name target
+// (remote DNS), with optional username/password auth.
+func socks5Connect(conn net.Conn, proxy *url.URL, host string, port int) error {
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	defer conn.SetDeadline(time.Time{})
+	var username, password string
+	if proxy.User != nil {
+		username = proxy.User.Username()
+		password, _ = proxy.User.Password()
+	}
+	greeting := []byte{0x05, 0x01, 0x00}
+	if username != "" {
+		greeting = []byte{0x05, 0x02, 0x00, 0x02}
+	}
+	if _, err := conn.Write(greeting); err != nil {
+		return err
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return err
+	}
+	if reply[0] != 0x05 || reply[1] == 0xff {
+		return fmt.Errorf("socks5: no acceptable auth method")
+	}
+	if reply[1] == 0x02 {
+		auth := []byte{0x01, byte(len(username))}
+		auth = append(auth, username...)
+		auth = append(auth, byte(len(password)))
+		auth = append(auth, password...)
+		if _, err := conn.Write(auth); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			return err
+		}
+		if reply[1] != 0x00 {
+			return fmt.Errorf("socks5: authentication failed")
+		}
+	}
+	if len(host) > 255 {
+		return fmt.Errorf("socks5: host name too long")
+	}
+	request := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
+	request = append(request, host...)
+	request = append(request, byte(port>>8), byte(port))
+	if _, err := conn.Write(request); err != nil {
+		return err
+	}
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return err
+	}
+	if head[1] != 0x00 {
+		return fmt.Errorf("socks5: connect rejected (code %d)", head[1])
+	}
+	var addrLen int
+	switch head[3] {
+	case 0x01:
+		addrLen = 4
+	case 0x03:
+		lengthByte := make([]byte, 1)
+		if _, err := io.ReadFull(conn, lengthByte); err != nil {
+			return err
+		}
+		addrLen = int(lengthByte[0])
+	case 0x04:
+		addrLen = 16
+	default:
+		return fmt.Errorf("socks5: unknown address type %d", head[3])
+	}
+	if _, err := io.ReadFull(conn, make([]byte, addrLen+2)); err != nil {
+		return err
+	}
+	return nil
+}
+
 func dialTLS(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
 	raw, err := dialRaw(ctx, endpoint)
 	if err != nil {
@@ -161,6 +237,23 @@ func dialRaw(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
 	var raw net.Conn
 	if proxy == nil {
 		raw, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port)))
+	} else if proxy.Scheme == "socks5" || proxy.Scheme == "socks5h" {
+		// SOCKS5 with remote DNS (socks5h semantics): the broker sees
+		// one stable egress IP — the tunnel exit — instead of this
+		// VM's rotating direct egress, whose changes can invalidate
+		// the resume token and force a password login.
+		proxyPort := proxy.Port()
+		if proxyPort == "" {
+			proxyPort = "1080"
+		}
+		raw, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(proxy.Hostname(), proxyPort))
+		if err == nil {
+			err = socks5Connect(raw, proxy, endpoint.Host, endpoint.Port)
+			if err != nil {
+				_ = raw.Close()
+				raw = nil
+			}
+		}
 	} else {
 		proxyPort := proxy.Port()
 		if proxyPort == "" {

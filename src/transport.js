@@ -97,16 +97,88 @@ export function proxyForHost(env = process.env, host = '') {
   try { url = new URL(raw); } catch {
     throw new MtUseError('Proxy environment variable is not a valid URL.', { code: 'CONFIGURATION_ERROR', exitCode: 2 });
   }
-  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) {
-    throw new MtUseError('Only HTTP CONNECT proxies are supported for direct WSS.', { code: 'CONFIGURATION_ERROR', exitCode: 2 });
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol) || !url.hostname) {
+    throw new MtUseError('Only HTTP CONNECT and SOCKS5 proxies are supported for direct WSS.', { code: 'CONFIGURATION_ERROR', exitCode: 2 });
   }
   return {
     protocol: url.protocol,
     host: url.hostname,
-    port: url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80),
+    port: url.port ? Number(url.port) : (url.protocol.startsWith('socks') ? 1080 : (url.protocol === 'https:' ? 443 : 80)),
     username: decodeURIComponent(url.username || ''),
     password: decodeURIComponent(url.password || ''),
   };
+}
+
+// SOCKS5 CONNECT with a domain-name target (remote DNS, socks5h
+// semantics): the broker sees one stable egress IP — the tunnel exit —
+// instead of this VM's rotating direct egress, whose changes can
+// invalidate the resume token and force a password login.
+export function socks5Handshake(socket, proxy, host, port) {
+  return new Promise((resolve, reject) => {
+    let stage = 'greeting';
+    let buffer = Buffer.alloc(0);
+    const fail = (error) => { socket.off('data', onData); reject(error); };
+    const onData = (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      try {
+        if (stage === 'greeting') {
+          if (buffer.length < 2) return;
+          const [version, method] = buffer;
+          buffer = buffer.subarray(2);
+          if (version !== 5 || method === 0xff) return fail(new Error('SOCKS5: no acceptable auth method.'));
+          if (method === 0x02) {
+            stage = 'auth';
+            const user = Buffer.from(proxy.username || '');
+            const pass = Buffer.from(proxy.password || '');
+            socket.write(Buffer.concat([Buffer.from([1, user.length]), user, Buffer.from([pass.length]), pass]));
+            return;
+          }
+          stage = 'connect';
+          sendConnect();
+          return;
+        }
+        if (stage === 'auth') {
+          if (buffer.length < 2) return;
+          const status = buffer[1];
+          buffer = buffer.subarray(2);
+          if (status !== 0) return fail(new Error('SOCKS5: authentication failed.'));
+          stage = 'connect';
+          sendConnect();
+          return;
+        }
+        if (stage === 'connect') {
+          if (buffer.length < 4) return;
+          const [, status, , atyp] = buffer;
+          if (status !== 0) return fail(new Error(`SOCKS5: connect rejected (code ${status}).`));
+          let addrLen;
+          if (atyp === 1) addrLen = 4;
+          else if (atyp === 4) addrLen = 16;
+          else if (atyp === 3) {
+            if (buffer.length < 5) return;
+            addrLen = buffer[4] + 1;
+          } else return fail(new Error(`SOCKS5: unknown address type ${atyp}.`));
+          if (buffer.length < 4 + addrLen + 2) return;
+          const rest = buffer.subarray(4 + addrLen + 2);
+          socket.off('data', onData);
+          if (rest.length) socket.unshift(rest);
+          resolve();
+        }
+      } catch (error) {
+        fail(error);
+      }
+    };
+    const sendConnect = () => {
+      const hostBytes = Buffer.from(host);
+      socket.write(Buffer.concat([
+        Buffer.from([5, 1, 0, 3, hostBytes.length]), hostBytes,
+        Buffer.from([(port >> 8) & 0xff, port & 0xff]),
+      ]));
+    };
+    socket.on('data', onData);
+    socket.write(proxy.username
+      ? Buffer.from([5, 2, 0, 2])
+      : Buffer.from([5, 1, 0]));
+  });
 }
 
 export async function openProxyTunnel(proxy, host, port, timeoutMs = 15_000) {
@@ -117,6 +189,13 @@ export async function openProxyTunnel(proxy, host, port, timeoutMs = 15_000) {
     socket.once('error', fail);
     socket.once('timeout', () => fail(new Error('Proxy CONNECT timed out.')));
     socket.once('connect', () => {
+      if (proxy.protocol.startsWith('socks')) {
+        socks5Handshake(socket, proxy, host, port).then(() => {
+          socket.setTimeout(0);
+          resolve();
+        }, fail);
+        return;
+      }
       const lines = [
         `CONNECT ${host}:${port} HTTP/1.1`,
         `Host: ${host}:${port}`,
